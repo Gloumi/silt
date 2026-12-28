@@ -23,8 +23,8 @@
 # published release, so this file is never edited by hand.
 
 cask "silt" do
-  version "0.7.0"
-  sha256 "2ce82ba9c63beefa26228de920f97eaad4bd714532103a79e198bdb4cf1c187b"
+  version "0.7.1"
+  sha256 "d12c6bd61b54845ce4dda05ca15bc59109e535ff58468cb4147d11ce63c376d1"
 
   url "https://github.com/Gloumi/silt/releases/download/v#{version}/Silt-#{version}.dmg"
   name "Silt"
