@@ -1695,7 +1695,7 @@ final class ScanModel {
             }
         }
         let treeID = scanID
-        let report = await Task.detached { SafeDeleter.delete(requests) }.value
+        let report = await delete(requests)
         // The user may have moved to a location served by another tree while
         // the deleter ran. The report's nodes index the old one then: they are
         // out of bounds or name something else, and a wrong mark would now be
@@ -2324,6 +2324,17 @@ final class ScanModel {
         refreshJunkIfShown()
     }
 
+    /// Runs the deleter off the main actor, writing down what has reached the
+    /// trash before the Finder is waited on: quit during that wait, and those
+    /// items would otherwise be in no record, impossible to put back from here.
+    private func delete(_ requests: [SafeDeleter.Request]) async -> DeletionReport {
+        await Task.detached {
+            SafeDeleter.delete(requests, beforeFinder: { items in
+                Task { @MainActor in self.remember(items) }
+            })
+        }.value
+    }
+
     /// Records what just went to the trash, so it survives the banner.
     private func remember(_ items: [TrashedItem]) {
         guard !items.isEmpty else { return }
@@ -2443,9 +2454,7 @@ final class ScanModel {
         }
 
         let treeID = scanID
-        let report = await Task.detached {
-            SafeDeleter.delete(requests)
-        }.value
+        let report = await delete(requests)
         // As in `confirmDeletion`: a tree swapped in meanwhile makes the
         // report's node an index into the wrong one.
         let sameTree = scanID == treeID

@@ -127,9 +127,29 @@ public enum SafeDeleter {
     /// `presence` is injectable for the same reason `TrashLedger.survivors` has
     /// a probe: the interesting case is a trash that lies, and no fixture can
     /// produce one.
+    ///
+    /// `beforeFinder` is handed what has already reached the trash when the
+    /// Finder is about to be asked for the rest. That can wait on a password
+    /// for minutes, and an app quit meanwhile would never see the report:
+    /// whatever has to be written down is written down there.
     public static func delete(
         _ requests: [Request],
-        presence: (String) -> TrashPresence = TrashLedger.presence(of:)
+        presence: (String) -> TrashPresence = TrashLedger.presence(of:),
+        beforeFinder: ([TrashedItem]) -> Void = { _ in }
+    ) -> DeletionReport {
+        delete(
+            requests, presence: presence, beforeFinder: beforeFinder,
+            finder: FinderTrash.delete
+        )
+    }
+
+    /// `finder` is injectable so that a test never raises the real one's
+    /// administrator dialog.
+    static func delete(
+        _ requests: [Request],
+        presence: (String) -> TrashPresence,
+        beforeFinder: ([TrashedItem]) -> Void,
+        finder: ([String]) -> [String?]
     ) -> DeletionReport {
         var report = DeletionReport()
         /// Denied by the filesystem, kept aside for one Finder attempt at the
@@ -161,7 +181,9 @@ public enum SafeDeleter {
         // administrator for items owned by another account, and macOS lets it
         // touch application bundles. Failures it resolves become successes.
         if !denied.isEmpty {
-            finderFallback(denied, presence: presence, into: &report)
+            if !report.trashed.isEmpty { beforeFinder(report.trashed) }
+            finderFallback(
+                denied, presence: presence, finder: finder, into: &report)
         }
         return report
     }
@@ -231,9 +253,10 @@ public enum SafeDeleter {
     private static func finderFallback(
         _ denied: [Request],
         presence: (String) -> TrashPresence,
+        finder: ([String]) -> [String?],
         into report: inout DeletionReport
     ) {
-        let landed = FinderTrash.delete(denied.map(\.path))
+        let landed = finder(denied.map(\.path))
         for (request, trashPath) in zip(denied, landed) {
             guard let trashPath else { continue }
             // Dropped first, then re-decided: an item the Finder only copied

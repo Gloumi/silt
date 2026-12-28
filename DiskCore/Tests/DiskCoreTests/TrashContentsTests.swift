@@ -71,4 +71,39 @@ struct TrashContentsTests {
         let ledger = TrashLedger.record(report.trashed, at: Date(), into: [])
         #expect(Set(ledger.map(\.trashPath)).count == 3)
     }
+
+    /// Uninstalling an app routinely has one item refused among ten that go
+    /// through. The ten must be known before the Finder is waited on.
+    @Test("What is already in the trash is reported before the Finder is asked")
+    func reportsBeforeTheFinder() throws {
+        let fixture = try Fixture()
+        let name = "silt-early-\(UUID().uuidString).bin"
+        try fixture.file(name, bytes: 10)
+        try fixture.file("closed/refused.bin", bytes: 10)
+        let closed = fixture.path + "/closed"
+        chmod(closed, 0o500)
+        defer { chmod(closed, 0o700) }
+
+        var early: [TrashedItem] = []
+        var earlyWhenAsked = -1
+        let report = SafeDeleter.delete(
+            [fixture.path + "/" + name, closed + "/refused.bin"].map {
+                .init(node: nil, path: $0, bytes: 10)
+            },
+            presence: TrashLedger.presence(of:),
+            beforeFinder: { early = $0 },
+            finder: { paths in
+                earlyWhenAsked = early.count
+                return paths.map { _ in nil }
+            }
+        )
+        defer {
+            for path in report.trashed.compactMap(\.trashPath) {
+                try? FileManager.default.removeItem(atPath: path)
+            }
+        }
+        #expect(earlyWhenAsked == 1)
+        #expect(early.first?.originalPath == fixture.path + "/" + name)
+        #expect(report.failures.map(\.path) == [closed + "/refused.bin"])
+    }
 }
