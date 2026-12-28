@@ -137,11 +137,17 @@ enum ScanVault {
     }
 
     #if !DEBUG
-    /// Never shows a keychain dialog: with `UIFail` a read that would need the
-    /// user returns an error instead. An ad-hoc signed build cannot read the
-    /// item its predecessor created, so that error is the normal case after an
-    /// update — but a locked keychain answers with the very same error, which
-    /// is why the caller checks the lock before treating it as a lost key.
+    /// Never shows a keychain dialog. `UIFail` alone does not see to that: the
+    /// file-based login keychain ignores it for the "wants to use your
+    /// confidential information" dialog, which every update then raised. Hence
+    /// `withoutKeychainDialogs`, under which the read returns an error instead.
+    ///
+    /// An ad-hoc signed build cannot read the item its predecessor created, so
+    /// that error is the normal case after an update, and the saved analyses
+    /// are lost with it. Signed with a Developer ID, each build would be known
+    /// as the same app and the read would simply succeed. A locked keychain
+    /// fails too, which is why the caller checks the lock before treating the
+    /// key as lost.
     private static func readKey() -> SymmetricKey? {
         guard let account = UserDefaults.standard.string(forKey: accountDefaultsKey) else { return nil }
         let query: [String: Any] = [
@@ -153,9 +159,19 @@ enum ScanVault {
             kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+        let status = withoutKeychainDialogs {
+            SecItemCopyMatching(query as CFDictionary, &item)
+        }
+        guard status == errSecSuccess,
               let data = item as? Data, data.count == 32 else { return nil }
         return SymmetricKey(data: data)
+    }
+
+    /// Runs `body` with every keychain dialog of this process turned into an
+    /// error. If that cannot be arranged, `body` does not run: no key for this
+    /// launch is better than a password prompt out of nowhere.
+    private static func withoutKeychainDialogs(_ body: () -> OSStatus) -> OSStatus {
+        (LegacyKeychain() as any LegacyKeychainCalls).withoutDialogs(body)
     }
 
     /// Whether the default keychain — the login keychain, where a generic
@@ -163,13 +179,13 @@ enum ScanVault {
     /// that cannot be told counts as locked: wrongly keeping the vault off for
     /// a launch costs a rescan, wrongly wiping it costs every saved analysis.
     private static func isDefaultKeychainUnlocked() -> Bool {
-        (LegacyKeychainProbe() as any KeychainLockProbe).isDefaultKeychainUnlocked()
+        (LegacyKeychain() as any LegacyKeychainCalls).isDefaultKeychainUnlocked()
     }
 
     /// Replaces a key that cannot be read. The old item is left in the keychain:
     /// deleting it could raise the very dialog this avoids. A fresh account name
     /// sidesteps it, and the files sealed with the lost key are emptied since
-    /// nothing can open them. `UIFail` on the add too: the keychain was found
+    /// nothing can open them. No dialog on the add either: the keychain was found
     /// unlocked a moment ago, but if it locked since, an add without it would
     /// ask for the password. If the new key cannot be stored the vault stays
     /// off: a key that would not survive the launch only produces files that
@@ -185,7 +201,8 @@ enum ScanVault {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
         ]
-        guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { return nil }
+        let status = withoutKeychainDialogs { SecItemAdd(add as CFDictionary, nil) }
+        guard status == errSecSuccess else { return nil }
         UserDefaults.standard.set(account, forKey: accountDefaultsKey)
         emptyDirectory()
         return key
@@ -194,15 +211,27 @@ enum ScanVault {
 }
 
 #if !DEBUG
-/// The lock state of the legacy file-based keychain has no modern API:
-/// `SecKeychainGetStatus` is deprecated but still exact for it, and it is the
-/// keychain the vault's key lives in. Called through a protocol so the one
-/// deliberate use does not warn on every build.
-private protocol KeychainLockProbe {
+/// Neither the lock state of the legacy file-based keychain nor its dialogs
+/// have a modern API: these calls are deprecated but still exact for it, and it
+/// is the keychain the vault's key lives in. Called through a protocol so the
+/// deliberate uses do not warn on every build.
+private protocol LegacyKeychainCalls {
     func isDefaultKeychainUnlocked() -> Bool
+    func withoutDialogs(_ body: () -> OSStatus) -> OSStatus
 }
 
-private struct LegacyKeychainProbe: KeychainLockProbe {
+private struct LegacyKeychain: LegacyKeychainCalls {
+    /// The switch is process-wide, so it is put back as it was found.
+    @available(macOS, deprecated: 10.10)
+    func withoutDialogs(_ body: () -> OSStatus) -> OSStatus {
+        var allowed: DarwinBoolean = true
+        SecKeychainGetUserInteractionAllowed(&allowed)
+        let status = SecKeychainSetUserInteractionAllowed(false)
+        guard status == errSecSuccess else { return status }
+        defer { SecKeychainSetUserInteractionAllowed(allowed.boolValue) }
+        return body()
+    }
+
     @available(macOS, deprecated: 10.10)
     func isDefaultKeychainUnlocked() -> Bool {
         var keychain: SecKeychain?
