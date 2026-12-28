@@ -96,7 +96,9 @@ c'est de compiler soi-même — voir [Développement](#développement).
 
 - Tout passe par la corbeille, une liste d'interdiction protège le système, et
   l'outil **Corbeille** garde la trace de ce que Silt y a mis pour le remettre
-  en place, même après avoir quitté l'app.
+  en place, même après avoir quitté l'app. La barre latérale compte tout ce que
+  contient la corbeille, y compris ce qui y a été mis hors de Silt (avec
+  l'accès complet au disque).
 - Une suppression est vérifiée après coup : sur certains volumes externes, la
   corbeille se contente de copier — Silt le détecte, le dit, et ne compte pas
   l'espace comme libéré. Une suppression définitive, quand aucune corbeille

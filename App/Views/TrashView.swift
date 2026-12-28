@@ -4,8 +4,8 @@ import SwiftUI
 
 /// The "Corbeille" tool: what Silt has put in the trash and can still put back.
 ///
-/// Its reason to exist is the gap the banner leaves. That undo dies when the
-/// message is dismissed and again when the app quits, and the Finder's own
+/// Its reason to exist is the gap the quick undo leaves. That one covers only
+/// the last deletion and dies when the app quits, and the Finder's own
 /// "Remettre" is missing on precisely the deletions that most need undoing —
 /// anything the Finder had to trash on our behalf. This list is what remains
 /// true afterwards.
@@ -16,19 +16,13 @@ struct TrashView: View {
     @State private var isWorking = false
 
     private var entries: [TrashLedgerEntry] { model.restorable }
+    private var others: [String] { model.otherTrashItems }
     private var selected: [TrashLedgerEntry] {
         entries.filter { selection.contains($0.id) }
     }
 
     var body: some View {
         content
-            .task { await model.refreshRestorable() }
-            // The trash also changes from outside this tool — a deletion, an
-            // undo, a Finder emptying. The epoch is how the other tools hear
-            // about it, and this one has more reason than most to listen.
-            .onChange(of: model.deletionEpoch) {
-                Task { await model.refreshRestorable() }
-            }
             .onChange(of: entries.map(\.id)) { _, ids in
                 // Never leave a tick on something that has left the trash.
                 selection.formIntersection(Set(ids))
@@ -37,35 +31,69 @@ struct TrashView: View {
 
     @ViewBuilder
     private var content: some View {
-        if entries.isEmpty {
+        if entries.isEmpty && others.isEmpty {
             ContentUnavailableView {
                 Label("Rien à restaurer", systemImage: "trash")
             } description: {
-                Text("Silt n'a rien mis à la corbeille, ou tout ce qu'il y avait mis en est déjà ressorti.")
+                Text(model.canReadTrash
+                     ? "La corbeille est vide."
+                     : "Silt n'a rien mis à la corbeille. Sans l'accès complet au disque, il ne voit pas ce qui y a été mis ailleurs.")
             } actions: {
+                if !model.canReadTrash {
+                    Button("Autoriser l'accès…") { FullDiskAccess.openSettings() }
+                }
                 Button("Ouvrir la corbeille", action: openTrash)
             }
         } else {
             VStack(spacing: 0) {
                 summary
+                if !model.canReadTrash { accessNotice }
                 List {
-                    Section {
-                        ForEach(entries) { entry in
-                            TrashRow(
-                                entry: entry,
-                                isSelected: selection.contains(entry.id),
-                                toggle: { toggle(entry) }
-                            )
+                    if !entries.isEmpty {
+                        Section {
+                            ForEach(entries) { entry in
+                                TrashRow(
+                                    entry: entry,
+                                    isSelected: selection.contains(entry.id),
+                                    toggle: { toggle(entry) }
+                                )
+                            }
+                        } footer: {
+                            Text("Ces éléments sont toujours dans la corbeille. Les restaurer les remet à leur emplacement d'origine ; vider la corbeille les supprime définitivement.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                    } footer: {
-                        Text("Ces éléments sont toujours dans la corbeille. Les restaurer les remet à leur emplacement d'origine ; vider la corbeille les supprime définitivement.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    }
+                    if !others.isEmpty {
+                        Section {
+                            ForEach(others, id: \.self) { OtherTrashRow(path: $0) }
+                        } header: {
+                            Text("Mis à la corbeille hors de Silt")
+                        } footer: {
+                            Text("Seul le Finder sait d'où viennent ces éléments : c'est là qu'ils se remettent en place. Vider la corbeille les supprime aussi.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .listStyle(.inset)
             }
         }
+    }
+
+    /// Said out loud: a partial list that looks complete contradicts the
+    /// Finder's window with no explanation.
+    private var accessNotice: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text("Liste partielle : sans l'accès complet au disque, Silt ne voit que ce qu'il a lui-même mis à la corbeille.")
+                .font(.callout)
+            Spacer(minLength: 8)
+            Button("Autoriser l'accès…") { FullDiskAccess.openSettings() }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
     }
 
     private var summary: some View {
@@ -74,7 +102,11 @@ struct TrashView: View {
                 Text(Format.bytes(entries.reduce(0) { $0 + $1.bytes }))
                     .font(.system(size: 22, weight: .semibold))
                     .monospacedDigit()
-                Text("\(entries.count) élément(s) restaurable(s)")
+                // Both figures when they differ, or this one would seem to
+                // contradict the sidebar's.
+                Text(model.trashItemCount > entries.count
+                     ? "\(entries.count) restaurable(s) sur \(model.trashItemCount) élément(s) dans la corbeille"
+                     : "\(entries.count) élément(s) restaurable(s)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -138,7 +170,29 @@ struct TrashView: View {
     }
 }
 
-// MARK: - Row
+// MARK: - Rows
+
+/// Something the user threw away outside Silt: a name, and no way back from
+/// here. No size either — a folder's would take walking it.
+private struct OtherTrashRow: View {
+    let path: String
+
+    var body: some View {
+        Text((path as NSString).lastPathComponent)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 3)
+            .contentShape(.rect)
+            .contextMenu {
+                Button("Afficher dans la corbeille") {
+                    NSWorkspace.shared.activateFileViewerSelecting(
+                        [URL(fileURLWithPath: path)]
+                    )
+                }
+            }
+    }
+}
 
 private struct TrashRow: View {
     let entry: TrashLedgerEntry

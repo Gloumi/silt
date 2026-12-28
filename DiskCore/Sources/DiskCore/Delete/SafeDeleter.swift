@@ -13,8 +13,8 @@ public struct TrashedItem: Sendable, Identifiable {
     public let bytes: Int64
     /// True when a plain rename was refused and the Finder had to be asked
     /// instead. Worth telling the user about: on that route the Finder's own
-    /// "Remettre" can come back greyed out, which leaves the in-app undo — good
-    /// only until the banner is dismissed — as the one way back.
+    /// "Remettre" can come back greyed out, which leaves the in-app undo and
+    /// the ledger behind the Corbeille tool as the only ways back.
     public let viaFinder: Bool
 
     public init(

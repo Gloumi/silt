@@ -124,10 +124,10 @@ struct SidebarView: View {
                     HStack(spacing: 6) {
                         Label("Corbeille", systemImage: "trash")
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        // The count, not the size: what matters here is whether
-                        // anything is still waiting to be put back.
-                        if !model.restorable.isEmpty {
-                            Text("\(model.restorable.count)")
+                        // The whole trash, not just what Silt put there: it is
+                        // the same trash the Finder shows.
+                        if model.trashItemCount > 0 {
+                            Text("\(model.trashItemCount)")
                                 .font(.caption)
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)

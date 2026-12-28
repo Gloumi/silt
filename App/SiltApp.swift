@@ -37,10 +37,18 @@ struct SiltApp: App {
                 // NSApp exists by the time a window appears, which it does not
                 // when Preferences is first constructed.
                 .task { Preferences.shared.applyAppearance() }
-                // Read once at launch so the sidebar can say straight away that
-                // something is still waiting to be put back — the tool itself
-                // may never be opened, and that count is the only hint.
-                .task { await model.refreshRestorable() }
+                // From here rather than from the Corbeille tool, which may
+                // never be opened: the sidebar's count has to be right from
+                // launch, and follow what happens to the trash in the Finder.
+                .task { await model.watchTrash() }
+                // At once after a deletion or on coming back from the Finder,
+                // not at the next pass.
+                .onChange(of: model.deletionEpoch) {
+                    Task { await model.refreshRestorable() }
+                }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: NSApplication.didBecomeActiveNotification
+                )) { _ in Task { await model.refreshRestorable() } }
                 // Runs again whenever the window is reopened, harmlessly:
                 // `start` owns its own cadence and ignores a second call, and
                 // the access check has already recorded this launch's answer,
@@ -165,6 +173,12 @@ struct SiltApp: App {
                 Button("Mettre à la corbeille") { model.requestDeletion() }
                     .keyboardShortcut(.delete, modifiers: .command)
                     .disabled(model.selection.isEmpty)
+                // Not ⌘Z, which belongs to whatever text is being edited.
+                Button("Annuler la mise à la corbeille") {
+                    Task { await model.undoLastDeletion() }
+                }
+                .keyboardShortcut("z", modifiers: [.command, .option])
+                .disabled(model.lastDeletion == nil)
                 Divider()
                 Toggle("Taille logique", isOn: Binding(
                     get: { model.useLogicalSize },
@@ -303,7 +317,7 @@ struct ContentView: View {
             if let message = model.deletionMessage {
                 DeletionBanner(
                     message: message,
-                    canUndo: model.lastDeletion != nil,
+                    canUndo: model.messageOffersUndo,
                     needsAppManagement: model.needsAppManagement,
                     onEmptyTrash: { Task { await model.emptyTrash() } },
                     onUndo: { Task { await model.undoLastDeletion() } },
@@ -489,7 +503,9 @@ struct ContentView: View {
 }
 
 
-/// Confirmation of what just happened, with the way back.
+/// What did not go as asked, or cannot be taken back, with the way back for
+/// the rest. A deletion that simply went to the trash shows nothing here: the
+/// sidebar's count says it.
 ///
 /// Shown after the fact rather than as an alert: the deletion is already
 /// reversible, so interrupting the user again would be ceremony without value.
@@ -528,7 +544,7 @@ private struct DeletionBanner: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         // The buttons come and go with the message — an offer to undo, then a
-        // bare "Restauration effectuée." — and a bandeau that shrank with them
+        // bare failure — and a bandeau that shrank with them
         // would shove the whole window's content up and down. The tallest state
         // sets the height for every state.
         .frame(minHeight: 42)

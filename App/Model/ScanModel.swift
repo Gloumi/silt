@@ -692,8 +692,9 @@ final class ScanModel {
     var deletionPlanBox: PlanBox?
     /// Last successful deletion, kept so it can be undone.
     ///
-    /// The banner's undo, and only that: it dies with the launch. Anything that
-    /// has to outlive the banner belongs in `restorable` below.
+    /// The quick undo — the menu's, and the banner's when there is one — and
+    /// only that: it dies with the launch. Anything that has to outlive it
+    /// belongs in `restorable` below.
     ///
     /// Nil when the deletion reached no trash at all — a batch removed outright
     /// on a volume that has none — so that no button is offered for a way back
@@ -703,10 +704,40 @@ final class ScanModel {
     /// first — the Corbeille tool's contents, and the durable route back once
     /// the banner is gone.
     private(set) var restorable: [TrashLedgerEntry] = []
+    /// Everything last seen in the trash, whoever put it there.
+    private var trashContents: Set<String> = []
+    /// How many items the trash holds, a folder counting for one.
+    ///
+    /// The union, not the listing alone: without Full Disk Access the listing
+    /// comes back empty, and what Silt put there itself is still known.
+    var trashItemCount: Int {
+        trashContents.union(restorable.map(\.trashPath)).count
+    }
+    /// What is in the trash and Silt did not put there, by name. Listed, not
+    /// restorable: only the Finder knows where these came from.
+    var otherTrashItems: [String] {
+        trashContents.subtracting(restorable.map(\.trashPath)).sorted {
+            ($0 as NSString).lastPathComponent.localizedStandardCompare(
+                ($1 as NSString).lastPathComponent) == .orderedAscending
+        }
+    }
+    /// False when macOS will not let us list the trash, and the count is then
+    /// only of what Silt put there. The tool has to say so.
+    private(set) var canReadTrash = true
+    private var hasLoadedLedger = false
+    /// Bumped whenever the ledger changes, so a reading of the trash begun
+    /// before the change is not applied over it.
+    private var ledgerRevision = 0
     /// Bumped after every confirmed deletion and every undo, so tools that
     /// measure the disk outside the tree know to look again.
     private(set) var deletionEpoch = 0
-    private(set) var deletionMessage: String?
+    private(set) var deletionMessage: String? {
+        didSet { messageOffersUndo = false }
+    }
+    /// Whether the message on screen is about `lastDeletion`. That deletion
+    /// outlives its own message, and "Annuler" beside an unrelated one would
+    /// undo something the user is not reading about.
+    private(set) var messageOffersUndo = false
     /// A deletion failed because macOS refused to let us touch another app's
     /// bundle — the fix is the « Gestion des apps » toggle in Settings, not a
     /// retry, so the banner grows a button when this is set.
@@ -1741,8 +1772,9 @@ final class ScanModel {
         forget(trashPaths: items
             .filter { !failedPaths.contains($0.originalPath) }
             .compactMap(\.trashPath))
+        // Success needs no words: the sidebar's count goes down.
         deletionMessage = failures.isEmpty
-            ? "Restauration effectuée."
+            ? nil
             : "\(failures.count) élément(s) n'ont pas pu être restaurés."
         deletionEpoch += 1
         treeDidChange()
@@ -1899,7 +1931,7 @@ final class ScanModel {
     /// folders and their "put back" records, and TCC would deny us direct
     /// access to `~/.Trash` anyway.
     func emptyTrash() async {
-        deletionMessage = "Vidage de la corbeille…"
+        deletionMessage = nil
         needsAppManagement = false
         let success = await Task.detached {
             let process = Process()
@@ -1927,7 +1959,7 @@ final class ScanModel {
             // ledger wholesale would erase it precisely then.
             await refreshRestorable()
             deletionMessage = restorable.isEmpty
-                ? "Corbeille vidée."
+                ? nil
                 : "Corbeille vidée — \(restorable.count) élément(s) ont résisté et restent restaurables ici."
             deletionEpoch += 1
         } else {
@@ -2202,17 +2234,51 @@ final class ScanModel {
 
     // MARK: - The durable trash ledger
 
-    /// Re-reads the ledger and retires whatever has left the trash since.
+    /// Looks at the trash again: what it holds, and what has left it since.
     ///
-    /// Called when the Corbeille tool appears and after every deletion epoch,
-    /// rather than on a timer: the trash changes under us — the user empties it
-    /// in the Finder — but not so often that polling would earn its keep.
+    /// Only the looking happens off the main actor. The ledger is changed on
+    /// it, through `forget`, like everywhere else: saving a copy filtered in
+    /// the background would erase whatever was trashed in the meantime.
     func refreshRestorable() async {
-        restorable = await Task.detached {
-            let survivors = TrashLedger.survivors(of: TrashLedger.load())
-            TrashLedger.save(survivors)
-            return survivors
+        if !hasLoadedLedger {
+            hasLoadedLedger = true
+            restorable = TrashLedger.load()
+        }
+        let revision = ledgerRevision
+        let known = restorable
+        let (contents, gone, readable) = await Task.detached {
+            let here = Set(TrashLedger.survivors(of: known).map(\.trashPath))
+            return (
+                TrashContents.items(),
+                known.map(\.trashPath).filter { !here.contains($0) },
+                TrashContents.isReadable()
+            )
         }.value
+        if readable != canReadTrash { canReadTrash = readable }
+        // Something was trashed or put back meanwhile: this reading is already
+        // out of date, and the next one is seconds away.
+        guard revision == ledgerRevision else { return }
+
+        // Compared first: this runs every few seconds, and assigning would
+        // redraw the sidebar each time for nothing.
+        if contents != trashContents { trashContents = contents }
+        if !gone.isEmpty {
+            forget(trashPaths: gone)
+            // Emptied behind our back: the space is free, the gauges must move.
+            deletionEpoch += 1
+        }
+    }
+
+    /// Keeps the trash's count true while the window is open.
+    ///
+    /// A poll, because without Full Disk Access `~/.Trash` can be neither
+    /// listed nor watched, while asking after each known item still works. One
+    /// pass is a directory listing and a few `lstat`s.
+    func watchTrash() async {
+        while !Task.isCancelled {
+            await refreshRestorable()
+            try? await Task.sleep(for: .seconds(3))
+        }
     }
 
     /// Puts back a selection from the Corbeille tool.
@@ -2242,8 +2308,8 @@ final class ScanModel {
 
         let restored = entries.count - failures.count
         var parts: [String] = []
-        if restored > 0 { parts.append("\(restored) élément(s) restauré(s).") }
         if let failure = failures.first {
+            if restored > 0 { parts.append("\(restored) élément(s) restauré(s).") }
             let name = (failure.path as NSString).lastPathComponent
             parts.append(
                 failures.count == 1
@@ -2251,7 +2317,7 @@ final class ScanModel {
                     : "\(failures.count) échecs, dont \(name) — \(failure.reason)"
             )
         }
-        deletionMessage = parts.joined(separator: " ")
+        deletionMessage = parts.isEmpty ? nil : parts.joined(separator: " ")
         needsAppManagement = false
         deletionEpoch += 1
         treeDidChange()
@@ -2266,12 +2332,14 @@ final class ScanModel {
         )
         TrashLedger.save(entries)
         restorable = entries
+        ledgerRevision += 1
     }
 
-    /// Retires trash paths whose items went back where they came from.
+    /// Retires trash paths whose items are no longer in the trash: put back,
+    /// or emptied out of it.
     ///
-    /// Only ever the successes: an item whose restore failed is still sitting
-    /// in the trash, and dropping it would strand it exactly as before.
+    /// Never on a failed restore alone: that item is still sitting in the
+    /// trash, and dropping it would strand it exactly as before.
     private func forget(trashPaths: [String]) {
         guard !trashPaths.isEmpty else { return }
         let kept = TrashLedger.forget(
@@ -2279,6 +2347,18 @@ final class ScanModel {
         )
         TrashLedger.save(kept)
         restorable = kept
+        trashContents.subtract(trashPaths)
+        ledgerRevision += 1
+        // The quick undo must not offer what is no longer there to put back.
+        if var report = lastDeletion {
+            let gone = Set(trashPaths)
+            report.trashed.removeAll { $0.trashPath.map(gone.contains) ?? false }
+            lastDeletion = report.restorable.isEmpty ? nil : report
+            if lastDeletion == nil {
+                undoSizes = [:]
+                messageOffersUndo = false
+            }
+        }
     }
 
     // MARK: - Uninstalling an application
@@ -3273,12 +3353,21 @@ final class ScanModel {
     /// reason — a bare "1 échec" left the user with nothing to act on — and,
     /// when macOS refused to touch an app bundle, the Settings toggle that
     /// unlocks it.
+    ///
+    /// Nothing at all when everything simply went to the trash: the sidebar's
+    /// count says so, and the Corbeille tool and the menu hold the way back.
     private func present(_ report: DeletionReport) {
         // Only when the bundle is ours: a permission failure on someone else's
         // app is an ownership problem, and no Settings toggle changes that.
         needsAppManagement = report.failures.contains {
             $0.isPermissionDenied && $0.path.hasSuffix(".app")
                 && foreignOwner(of: $0.path) == nil
+        }
+        guard !report.failures.isEmpty || !report.refused.isEmpty
+                || !report.erased.isEmpty
+        else {
+            deletionMessage = nil
+            return
         }
 
         var parts: [String] = []
@@ -3306,10 +3395,10 @@ final class ScanModel {
         }
         // The Finder route loses the Finder's own "Remettre" often enough that
         // saying nothing would leave the user believing in an undo that is not
-        // there. "Annuler" here still works — until this banner is dismissed.
+        // there. The Corbeille tool still has it.
         if !report.finderAssisted.isEmpty {
             parts.append(
-                "\(report.finderAssisted.count) élément(s) sont passés par le Finder : « Remettre » peut y être indisponible, « Annuler » reste fiable tant que ce message est affiché."
+                "\(report.finderAssisted.count) élément(s) sont passés par le Finder : « Remettre » peut y être indisponible, l'outil « Corbeille » reste fiable."
             )
         }
         if !report.refused.isEmpty {
@@ -3346,6 +3435,7 @@ final class ScanModel {
             )
         }
         deletionMessage = parts.joined(separator: " ")
+        messageOffersUndo = lastDeletion != nil
     }
 
     /// The banner, after the Snapshots tool has been at work.
